@@ -453,3 +453,18 @@ fn socket_edge_cases() {
     assert_eq!(o.result, json!(0), "{:?}", o.error);
     assert!(t.elapsed().as_secs_f64() < 5.0);
 }
+
+#[test]
+fn add_takes_creation_properties_in_place_of_a_missing_text() {
+    let mut s = session();
+    let o = run_code(
+        &mut s,
+        r#"var w = new Window("palette", "p");
+var a = w.add("group", undefined, { name: "row" });
+var b = w.add("group", undefined, undefined, { name: "row2" });
+var c = w.add("panel", undefined, "Title", { name: "box" });
+[a.properties.name, a.name, a.text, b.name, c.name, c.text].join("|")"#,
+        "cp.jsx",
+    );
+    assert_eq!(o.result, json!("row|row||row2|box|Title"), "{:?}", o.error);
+}
