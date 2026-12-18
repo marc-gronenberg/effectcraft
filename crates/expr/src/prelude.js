@@ -61,7 +61,7 @@ function __err(msg) {
 // Array maths (targets of the operator rewrite).
 
 function __v(x) {
-  if (x !== null && typeof x === 'object' && x.__isProp === true) return x.value;
+  if (x !== null && (typeof x === 'object' || typeof x === 'function') && x.__isProp === true) return x.value;
   return x;
 }
 
@@ -975,14 +975,30 @@ var __propHandler = {
     var x = v[k];
     // Property groups and layers are callable: hand them over as they are, not bound like methods
     // (#809).
-    if (typeof x === 'function' && (x.__isGroup || x.__isLayer)) return x;
+    if (typeof x === 'function' && (x.__isGroup || x.__isLayer || x.__isProp)) return x;
     return typeof x === 'function' ? x.bind(v) : x;
+  },
+  // A layer-valued property is called like its layer: `effect("Map")("Layer")("Effects")` (#3553).
+  apply: function (t, self, args) {
+    var lv = t.value;
+    if (!lv?.__isLayer) __err('Property "' + t.name + '" is not a function');
+    return lv(args[0]);
   },
 };
 
 var __mkProp = (function (P) {
   return function (c, l, path) {
-    return new P(new Prop(c, l, path), __propHandler);
+    var p = new Prop(c, l, path);
+    if (p.__info[2] !== 'layer') return new P(p, __propHandler);
+    // Only a callable target makes a callable proxy: a layer-valued property gets one with the
+    // property's fields and methods. Other properties stay plain objects (`typeof` 'object').
+    var f = function () {};
+    delete f.name;
+    delete f.length;
+    Prop.call(f, c, l, path);
+    f.__i = p.__i;
+    Object.setPrototypeOf(f, Prop.prototype);
+    return new P(f, __propHandler);
   };
 })(Proxy);
 

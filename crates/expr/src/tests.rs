@@ -1818,6 +1818,11 @@ fn layer_control_property_stands_for_its_layer() {
     assert_close!(f.num("effect('Map')(1).index", 0.0), 2.0);
     assert_close!(f.num("effect('Map')(1).transform.position[0]", 0.0), 100.0);
     assert_close!(f.num("effect('Map')(1).value.name == 'B' ? 1 : 0", 0.0), 1.0);
+    // Called, it is the layer too, as rigs read another layer's groups through it (#3553).
+    assert_close!(f.num("effect('Map')('Layer')('Transform')('Position')[0]", 0.0), 100.0);
+    assert_close!(f.num("effect('Map')(1)('transform').position[0] + effect('Map')(1).index", 0.0), 102.0);
+    // Other properties still can't be called.
+    assert_close!(f.num("try { transform.position(1); 0 } catch (e) { 1 }", 0.0), 1.0);
 }
 
 #[test]
