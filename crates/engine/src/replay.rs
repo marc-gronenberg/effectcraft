@@ -41,7 +41,7 @@ pub const MAX_SCRIPT_BYTES: usize = 64 << 20;
 /// Most lines [`run`] reads.
 pub const MAX_LINES: usize = 100_000;
 /// Exported scripts stay below this size: the oldest steps are dropped (and counted).
-const MAX_EXPORT_BYTES: usize = 32 << 20;
+pub(crate) const MAX_EXPORT_BYTES: usize = 32 << 20;
 /// Folder of saved repros in the settings store (next to `Logs`).
 pub const REPRO_DIR: &str = "Repros";
 /// Automatic crash repros kept (the oldest are removed).
@@ -171,6 +171,24 @@ fn command_line(id: &str, params: &Value) -> String {
         o.insert("params".into(), params.clone());
     }
     Value::Object(o).to_string()
+}
+
+/// About how long a journal entry is as text, without building the text.
+pub(crate) fn entry_bytes(id: &str, params: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(id.len());
+    // Counting can't fail, and every key of a `Value` is a string.
+    let _ = serde_json::to_writer(&mut count, params);
+    count.0
 }
 
 /// Saving writes the user's files and doesn't change the project: left out of repros.
@@ -701,6 +719,21 @@ mod tests {
         }
         let _ = s.execute("test.panic", json!({}));
         assert_eq!(store.list(super::REPRO_DIR).len(), super::KEEP_CRASH_REPROS);
+    }
+
+    /// #5714: a drag of thousands of keys writes long entries. The journal keeps no more of them
+    /// than a repro can hold a few times over, and the export still gets the newest.
+    #[test]
+    fn long_entries_do_not_pile_up_in_the_journal() {
+        let mut s = Session::new();
+        let long = "x".repeat(super::MAX_EXPORT_BYTES / 8);
+        for i in 0..40 {
+            s.execute("comp.new", json!({"name": format!("C{i}"), "note": long})).unwrap();
+        }
+        let kept: usize = s.journal.iter().map(|(_, p)| p.to_string().len()).sum();
+        assert!(kept < 3 * super::MAX_EXPORT_BYTES, "{kept} bytes");
+        assert!(kept > super::MAX_EXPORT_BYTES, "a repro still fills up: {kept} bytes");
+        assert_eq!(s.journal.last().unwrap().1["name"], "C39");
     }
 
     #[test]

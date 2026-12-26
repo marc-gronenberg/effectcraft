@@ -1,4 +1,5 @@
 use super::{EngineError, Event, Result, Session, Value, commands, guard};
+use crate::replay::MAX_EXPORT_BYTES;
 
 impl Session {
     pub fn new() -> Session {
@@ -63,12 +64,36 @@ impl Session {
             } else {
                 None
             };
-            self.journal.push(entry.unwrap_or_else(|| (id.to_string(), params)));
+            let (id, params) = entry.unwrap_or_else(|| (id.to_string(), params));
+            self.journal_bytes = self.journal_bytes.saturating_add(crate::replay::entry_bytes(&id, &params));
+            self.journal.push((id, params));
             if self.journal.len() > 10_000 {
                 self.journal.drain(..1000);
             }
+            if self.journal_bytes > 2 * MAX_EXPORT_BYTES {
+                self.trim_journal();
+            }
         }
         Ok(r)
+    }
+
+    /// Drop the oldest journal entries until the rest is well below the limit: one entry can hold
+    /// thousands of keyframes, so their count alone is no bound (#5714). More than a repro can hold
+    /// is kept, so that an export still says it dropped steps, and the newest entry always is.
+    fn trim_journal(&mut self) {
+        // Measured afresh: entries also leave the journal without being counted.
+        let sizes: Vec<usize> = self.journal.iter().map(|(id, params)| crate::replay::entry_bytes(id, params)).collect();
+        let mut left: usize = sizes.iter().sum();
+        let mut drop = 0;
+        for size in sizes.iter().take(sizes.len().saturating_sub(1)) {
+            if left <= MAX_EXPORT_BYTES / 2 * 3 {
+                break;
+            }
+            left = left.saturating_sub(*size);
+            drop += 1;
+        }
+        self.journal.drain(..drop);
+        self.journal_bytes = left;
     }
 
     /// [`Session::execute`] for agents and scripts (MCP, CLI, control channel): unknown top-level

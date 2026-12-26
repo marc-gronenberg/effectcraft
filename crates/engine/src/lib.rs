@@ -197,8 +197,11 @@ pub struct Session {
     /// Stepped each time Edit ▸ Copy or Cut replaces the clipboard, also when Cut then refuses to
     /// remove anything, so a frontend knows to replace the system clipboard.
     pub copies: u64,
-    /// Commands executed: (id, params).
+    /// Commands executed: (id, params). The oldest are dropped once there are too many, or once
+    /// they are far longer than a repro may be.
     pub journal: Vec<(String, Value)>,
+    /// At most how long the entries of `journal` are as text.
+    pub journal_bytes: usize,
     /// Processed-layer pixels reused across frames and edits (content-keyed, never stale).
     pub layer_cache: Arc<LayerCache>,
     /// Set when this project closes ([`Session::replace_project`]), then replaced by a fresh flag
@@ -497,6 +500,7 @@ impl Default for Session {
             events: vec![],
             copies: 0,
             journal: vec![],
+            journal_bytes: 0,
             layer_cache: Arc::new(LayerCache::default()),
             project_closed: Default::default(),
             crypto_probe: Default::default(),
