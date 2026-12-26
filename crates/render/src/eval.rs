@@ -38,7 +38,15 @@ impl<'a> FrameLookup<'a> {
     }
 }
 
-impl crate::Renderer<'_> {
+impl<'a> crate::Renderer<'a> {
+    /// Run `draw` with a lookup for `ctx`'s composition, so that each parent step and each region
+    /// check of the draw costs the same however many layers the composition has. For a frontend
+    /// that walks the layers itself, as the GPU compositor does.
+    pub fn with_frame_lookup<T>(&self, ctx: &EvalCtx<'a>, draw: impl for<'b> FnOnce(&crate::Renderer<'b>, &EvalCtx<'b>) -> T) -> T {
+        let lookup = FrameLookup::new(ctx.comp);
+        draw(&crate::Renderer { frame_lookup: Some(&lookup), ..*self }, ctx)
+    }
+
     pub(crate) fn lookup_for(&self, ctx: &EvalCtx) -> Option<&FrameLookup<'_>> {
         self.frame_lookup.filter(|lookup| std::ptr::eq(lookup.comp, ctx.comp))
     }
