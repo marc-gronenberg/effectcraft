@@ -496,6 +496,101 @@ fn ink_x(face: FaceId, gid: u32) -> Option<(f32, f32)> {
     Some((r.x0 as f32, r.x1 as f32))
 }
 
+/// Scanlines a glyph's sides are measured on for optical kerning, from [`SIDES_BOTTOM`] em
+/// below the baseline to [`SIDES_TOP`] em above it.
+const SIDE_LINES: usize = 48;
+const SIDES_BOTTOM: f64 = -0.25;
+const SIDES_TOP: f64 = 1.0;
+
+/// The horizontal ink extent `(x0, x1)` (em) of a glyph on each scanline; `None` where the line
+/// meets no ink.
+type Sides = [Option<(f32, f32)>; SIDE_LINES];
+
+/// The [`Sides`] of a glyph, cached. `None` without ink.
+fn glyph_sides(face: FaceId, gid: u32) -> Option<Arc<Sides>> {
+    type Cache = Mutex<HashMap<(FaceId, u32), Option<Arc<Sides>>>>;
+    static C: OnceLock<Cache> = OnceLock::new();
+    let c = C.get_or_init(Default::default);
+    if let Some(v) = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(face, gid)) {
+        return v.clone();
+    }
+    let v = measure_sides(face, gid).map(Arc::new);
+    let mut m = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if m.len() > 50_000 {
+        m.clear();
+    }
+    m.insert((face, gid), v.clone());
+    v
+}
+
+fn measure_sides(face: FaceId, gid: u32) -> Option<Sides> {
+    let f = fonts::face(face);
+    let em = f64::from(f.units_per_em());
+    let path = crate::outline_units(face, gid)?;
+    let line_y = |i: usize| (SIDES_BOTTOM + (SIDES_TOP - SIDES_BOTTOM) * (i as f64 + 0.5) / SIDE_LINES as f64) * em;
+    let mut ink: [Option<(f64, f64)>; SIDE_LINES] = [None; SIDE_LINES];
+    let mut edge = |a: kurbo::Point, b: kurbo::Point| {
+        for (i, ink) in ink.iter_mut().enumerate() {
+            let y = line_y(i);
+            if (a.y <= y) != (b.y <= y) {
+                let x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y);
+                *ink = Some(ink.map_or((x, x), |(x0, x1)| (x0.min(x), x1.max(x))));
+            }
+        }
+    };
+    let (mut first, mut last) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
+    kurbo::flatten(path.elements().iter().copied(), em * 0.002, |el| match el {
+        kurbo::PathEl::MoveTo(p) => (first, last) = (p, p),
+        kurbo::PathEl::LineTo(p) => {
+            edge(last, p);
+            last = p;
+        }
+        kurbo::PathEl::ClosePath => {
+            edge(last, first);
+            last = first;
+        }
+        _ => {}
+    });
+    let sides = ink.map(|l| l.map(|(x0, x1)| ((x0 / em) as f32, (x1 / em) as f32)));
+    sides.iter().any(Option::is_some).then_some(sides)
+}
+
+/// Optical kerning (em) of a pair whose left glyph is `adv` em wide. It brings the space between
+/// the two shapes near one value, so slanted pairs (`AV`, `WA`) move together and straight ones
+/// (`HH`) stay almost where the font puts them.
+///
+/// The space is a mix of the mean over the scanlines and the narrowest one. An open side counts
+/// at most `DEPTH` beyond its glyph's outermost ink, so the bay of an `L` or `T` doesn't pull
+/// without limit. The first four constants are fitted to After Effects' widths of three texts in
+/// Arial Bold (#3557).
+fn optical_kern(left: &Sides, adv: f32, right: &Sides) -> f32 {
+    const DEPTH: f32 = 0.15;
+    const MEAN_SHARE: f32 = 0.4;
+    const SPACE: f32 = 0.115;
+    const STRENGTH: f32 = 0.8;
+    /// Kerning never brings the shapes closer than this.
+    const CLEARANCE: f32 = 0.02;
+    let nearest = |it: &mut dyn Iterator<Item = f32>| it.fold(f32::INFINITY, f32::min);
+    let l0 = nearest(&mut left.iter().flatten().map(|s| adv - s.1));
+    let r0 = nearest(&mut right.iter().flatten().map(|s| s.0));
+    let (mut sum, mut lines, mut min) = (0.0, 0.0, f32::INFINITY);
+    for (l, r) in left.iter().zip(right) {
+        if l.is_none() && r.is_none() {
+            continue;
+        }
+        let gap = l.map_or(l0 + DEPTH, |s| (adv - s.1).min(l0 + DEPTH)) + r.map_or(r0 + DEPTH, |s| s.0.min(r0 + DEPTH));
+        sum += gap;
+        lines += 1.0;
+        min = min.min(gap);
+    }
+    // Shapes that touch as designed (joined scripts, connected hands) stay joined.
+    if lines == 0.0 || !min.is_finite() || min <= 0.0 {
+        return 0.0;
+    }
+    let space = MEAN_SHARE * sum / lines + (1.0 - MEAN_SHARE) * min;
+    (STRENGTH * (SPACE - space)).max((CLEARANCE - min).min(0.0))
+}
+
 fn shape_item(chars: &[(usize, char, char)], rtl: bool, face: FaceId, size: f32, style: &TextStyle, run: usize, form: Form) -> Vec<ShapedGlyph> {
     let f = fonts::face(face);
     let (Some(font), Some(data)) = (f.font(), f.shaper_data()) else { return Vec::new() };
@@ -578,6 +673,8 @@ fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_st
         Some((x0 * k, g.adv - x1 * k))
     };
     let is_space = |g: &ShapedGlyph| text[g.cluster..].chars().next().is_none_or(char::is_whitespace);
+    // The font's advances: optical kerning doesn't undo what tsume takes off.
+    let advances: Vec<f32> = if style.optical { glyphs.iter().map(|g| g.adv).collect() } else { Vec::new() };
     if style.tsume > 0.0 {
         let t = style.tsume.clamp(0.0, 1.0);
         for g in glyphs.iter_mut() {
@@ -591,19 +688,27 @@ fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_st
         }
     }
     if style.optical && glyphs.len() > 1 {
-        // Pull every pair's ink gap halfway toward the item's median gap.
-        let sides: Vec<Option<(f32, f32)>> = glyphs.iter().map(|g| if is_space(g) { None } else { side(g) }).collect();
-        let gaps: Vec<Option<f32>> = (1..glyphs.len()).map(|i| Some(sides[i - 1]?.1 + sides[i]?.0)).collect();
-        let mut sorted: Vec<f32> = gaps.iter().flatten().copied().collect();
-        sorted.sort_by(f32::total_cmp);
-        if let Some(&median) = sorted.get(sorted.len() / 2) {
-            for (i, gap) in gaps.iter().enumerate() {
-                if let Some(gap) = gap
-                    && glyphs[i + 1].cluster != glyphs[i].cluster
-                {
-                    glyphs[i + 1].pre += (median - gap) * 0.5;
-                }
+        let mut prev: Option<usize> = None;
+        let mut start = 0;
+        for i in 0..glyphs.len() {
+            if i > 0 && glyphs[i].cluster != glyphs[i - 1].cluster {
+                start = i;
             }
+            // Marks take no room of their own: the letters around them are the pair.
+            if advances[i] <= 0.0 {
+                continue;
+            }
+            if let Some(p) = prev
+                && glyphs[p].cluster != glyphs[i].cluster
+                && style.h_scale > 0.0
+                && !is_space(&glyphs[p])
+                && !is_space(&glyphs[i])
+                && let (Some(l), Some(r)) = (glyph_sides(glyphs[p].face, glyphs[p].id), glyph_sides(glyphs[i].face, glyphs[i].id))
+            {
+                let em = glyphs[i].size * style.h_scale;
+                glyphs[start].pre += optical_kern(&l, advances[p] / em, &r) * em;
+            }
+            prev = Some(i);
         }
     }
     if style.manual_kern.is_some() {

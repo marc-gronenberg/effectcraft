@@ -338,6 +338,17 @@ fn super_subscript_tsume_and_kerning_metrics() {
     assert_eq!((l.glyphs[0].h_scale, l.glyphs[0].v_scale), (2.0, 0.5));
 }
 
+/// Optical kerning brings slanted shapes closer together than straight ones, also where a text
+/// is a single pair (#3557).
+#[test]
+fn optical_kerning_follows_the_shapes() {
+    let base = TextStyle { kerning: false, ..st(200.0) };
+    let moved = |t: &str| measure(t, &TextStyle { optical: true, ..base.clone() }) - measure(t, &base);
+    assert!(moved("AV") < moved("HH") * 1.5 && moved("AV") < 0.0, "AV {} HH {}", moved("AV"), moved("HH"));
+    // A pair is spaced alike whatever stands beside it.
+    assert!((moved("AVAVA") - 4.0 * moved("AV")).abs() < 1.0, "{} {}", moved("AVAVA"), moved("AV"));
+}
+
 #[test]
 fn indents_and_paragraph_spacing() {
     let s = st(20.0);
